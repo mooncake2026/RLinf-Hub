@@ -64,10 +64,12 @@ Run from `envs/fast_rua` with `omegaconf` installed. The split checks all 1,400 
 
 To record one pair, use the isolated harness environment from the setup above. Set `EVAL_API_BASE` to your trusted model's Chat Completions base URL ending in `/v1`. Set `EVAL_OUT` to a fresh directory per checkpoint. The training service still accepts only trials 0–34.
 
+The harness requires a nonempty API key even when a local server skips authentication. The example uses a placeholder for that server and disables the default key file. If your endpoint requires authentication, remove the `OPENAI_API_KEY=local-eval` prefix and set `OPENAI_API_KEY` in the harness environment. Keep keys out of the command and recording directory.
+
 ```bash
 python -m fast_rua.evaluate split > held-out.jsonl
-python -m fast_rua.evaluate record --task libero_goal_t0 --seed 35 --out "$EVAL_OUT" \
-  --set "api_base=$EVAL_API_BASE" --set model=fast-rua-4b-sft \
+OPENAI_API_KEY=local-eval python -m fast_rua.evaluate record --task libero_goal_t0 --seed 35 --out "$EVAL_OUT" \
+  --set "api_base=$EVAL_API_BASE" --set api_key_file= --set model=fast-rua-4b-sft \
   --set api=openai --set responses=false --set stream=false --set "sam3_url=$SAM3_URL"
 ```
 

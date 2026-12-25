@@ -64,10 +64,12 @@ python -m fast_rua.train
 
 要记录其中一条，将 `EVAL_API_BASE` 设为可信模型服务的 Chat Completions 基础地址，以 `/v1` 结尾。每个检查点单独指定一个新的 `EVAL_OUT` 目录。训练服务仍只接受编号 0–34 的初态。
 
+即使本地服务无需认证，工具运行环境也要求 API 密钥非空。示例为这类服务设置占位值，并禁用默认密钥文件。若服务需要认证，请移除命令前的 `OPENAI_API_KEY=local-eval`，在工具运行环境中设置 `OPENAI_API_KEY`。请勿将密钥写入命令或回合记录目录。
+
 ```bash
 python -m fast_rua.evaluate split > held-out.jsonl
-python -m fast_rua.evaluate record --task libero_goal_t0 --seed 35 --out "$EVAL_OUT" \
-  --set "api_base=$EVAL_API_BASE" --set model=fast-rua-4b-sft \
+OPENAI_API_KEY=local-eval python -m fast_rua.evaluate record --task libero_goal_t0 --seed 35 --out "$EVAL_OUT" \
+  --set "api_base=$EVAL_API_BASE" --set api_key_file= --set model=fast-rua-4b-sft \
   --set api=openai --set responses=false --set stream=false --set "sam3_url=$SAM3_URL"
 ```
 
