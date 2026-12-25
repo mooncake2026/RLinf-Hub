@@ -9,7 +9,7 @@ This draft trains the [Fast-RUA](https://github.com/roboterax/Fast-RUA) planner 
 - **RLinf version:** [806a80a57902ef9cd1a00e63d84a02912c6a96b3](https://github.com/RLinf/RLinf/commit/806a80a57902ef9cd1a00e63d84a02912c6a96b3) in the earlier GPU run. The recorded environment used PyTorch 2.12, Transformers 5.8.1 and SGLang 0.5.19 on ROCm. These versions describe that run, not a tested install matrix.
 - **Upstream:** The adapter targets the [public LIBERO CLI](https://github.com/roboterax/Fast-RUA/blob/76cde4285fe89b47512dc12028fde914704b1dfa/examples/eval/eval_libero.sh). Supply a trusted Fast-RUA-4B-SFT checkpoint with its Qwen3.5 processor and chat template. The checkpoint revision and prompt parity with the earlier run remain unverified.
 - **Capabilities:** A single-node entry point launches the agent loop and actor directly. It uses built-in GRPO and Qwen support, so no custom registry or `RLINF_EXT_MODULE` is required. The harness executes tools; LIBERO success gives reward 1 and failure gives 0. Missing verdicts discard the group.
-- **Limitations:** No checkpoint export, evaluation, hardware control or multi-node routing. The earlier implementation used a different launcher and a ROCm vision projection workaround discussed in [RLinf#2126](https://github.com/RLinf/RLinf/pull/2126). This package leaves core and Transformers unchanged.
+- **Limitations:** Held-out evaluation uses a separate harness process. Checkpoint export, hardware control and multi-node routing remain out of scope. The earlier implementation used a different launcher and a ROCm vision projection workaround discussed in [RLinf#2126](https://github.com/RLinf/RLinf/pull/2126). This package leaves core and Transformers unchanged.
 
 ## Directory Layout
 
@@ -58,6 +58,32 @@ python -m fast_rua.train
 
 Leave loopback ports 18790–18792 free. Stop the episode service after training. It deletes temporary episode records. The trainer keeps the state list and diagnostics under `RUA_OUTPUT`.
 
+## Record and replay held-out episodes
+
+Run from `envs/fast_rua` with `omegaconf` installed. The split checks all 1,400 training IDs from `fast_rua.inputs.states()`. It reserves initial states 35–49 for the same 40 tasks, giving 600 pairs under the [LIBERO protocol](https://github.com/roboterax/Fast-RUA/blob/76cde4285fe89b47512dc12028fde914704b1dfa/harness/src/rua_harness/benches/libero/protocol.py).
+
+To record one pair, use the isolated harness environment from the setup above. Set `EVAL_API_BASE` to your trusted model's Chat Completions base URL ending in `/v1`. Set `EVAL_OUT` to a fresh directory per checkpoint. The training service still accepts only trials 0–34.
+
+```bash
+python -m fast_rua.evaluate split > held-out.jsonl
+python -m fast_rua.evaluate record --task libero_goal_t0 --seed 35 --out "$EVAL_OUT" \
+  --set "api_base=$EVAL_API_BASE" --set model=fast-rua-4b-sft \
+  --set api=openai --set responses=false --set stream=false --set "sam3_url=$SAM3_URL"
+```
+
+Set `EPISODE` to the directory printed by `record`. The command exits with status 1 for harness errors or missing verdicts. With a valid verdict and no harness errors, it exits with status 0 even if the task failed.
+
+Keep the files together and private. Each line in `requests.jsonl` contains a full request with the original images and tool definitions. Repeated images can consume substantial disk space. Only `record` enables this trace. The following commands replay from turn 2 into `replay.jsonl` and summarize the entire run. For a single-turn episode, omit `--from-turn 2`.
+
+```bash
+python -m fast_rua.evaluate replay "$EPISODE" --from-turn 2 > replay.jsonl
+python -m fast_rua.evaluate summarize "$EVAL_OUT"
+```
+
+Replay starts at the selected turn (default 1). It pairs each recorded request with the assistant's calls and arguments, tool responses by ID from `transcript.json`, and the final verdict from `result.json`. Replay runs offline without calling the model, executing tools or restoring simulator state. A failed final request can have a null assistant reply.
+
+The summary also accepts ordinary saved harness runs. Only error-free records at the expected initial state with matching boolean values in `result.json` for `success` and `verdict.success` count toward `success_rate_valid`. With no valid verdicts it returns `null`. Check the counts for task failures, missing verdicts, harness errors and unrecorded states. Duplicate or out-of-split records raise an error.
+
 ## Verification and Results
 
 For CPU tests alone, install `pytest` and `omegaconf` in a separate environment, then run from the project directory:
@@ -66,7 +92,7 @@ For CPU tests alone, install `pytest` and `omegaconf` in a separate environment,
 python -B -m pytest -q -p no:cacheprovider tests
 ```
 
-Five tests passed locally. They check the shuffled list of 1,400 training states (trials 0–34), OmegaConf resolution, queue depth, tool parsing, turn deltas and the CLI/result boundary. They do not compose Hydra or run Ray.
+CPU tests check the held-out split against the shuffled list of 1,400 training states (trials 0–34) and audit synthetic records, including tool call IDs, missing replies and replay from a later turn. They also check OmegaConf resolution, queue depth, tool parsing, turn deltas and the CLI/result boundary. Live evaluation, Hydra composition and Ray remain untested.
 
 For a GPU smoke test, inspect `updates.*.jsonl` for eight groups per rank and changed finite parameter samples on four ranks per update. Compare TensorBoard gradient norms and synchronized versions against `versions.*.jsonl`, which records the first observed generation per version per worker. Expect finite positive norms and generation on versions 1 and 2. The last sync may have no subsequent generation. The optimizer horizon is 60 steps, but the runner stops at three, before the first save at five.
 

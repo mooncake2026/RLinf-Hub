@@ -9,7 +9,7 @@
 - **RLinf 版本**：历史 GPU 运行使用 [806a80a57902ef9cd1a00e63d84a02912c6a96b3](https://github.com/RLinf/RLinf/commit/806a80a57902ef9cd1a00e63d84a02912c6a96b3)，ROCm 环境包含 PyTorch 2.12、Transformers 5.8.1 和 SGLang 0.5.19。全新安装的兼容性待验证。
 - **上游依赖**：按 [Fast-RUA 公开入口](https://github.com/roboterax/Fast-RUA/blob/76cde4285fe89b47512dc12028fde914704b1dfa/examples/eval/eval_libero.sh) 调用 LIBERO。需自备可信的 Fast-RUA-4B-SFT 权重、Qwen3.5 处理器与对话模板。权重版本和提示词尚未与历史训练逐项核对。
 - **接入方式**：单机入口直接启动智能体和训练进程，沿用 RLinf 内置的 Qwen 支持和 GRPO，无需设置 `RLINF_EXT_MODULE`。工具由 Fast-RUA 执行，LIBERO 判成功得 1，失败得 0，缺判定则整组丢弃。
-- **限制**：不含权重导出、评测、真机控制和跨节点路由。历史运行用过不同的启动器和 [RLinf#2126](https://github.com/RLinf/RLinf/pull/2126) 讨论的视觉投影替代实现。此包不改 RLinf 和 Transformers。
+- **限制**：留出集评测单独启动 Fast-RUA 评测进程。暂不支持权重导出、真机控制和跨节点路由。历史运行用过不同的启动器和 [RLinf#2126](https://github.com/RLinf/RLinf/pull/2126) 讨论的视觉投影替代实现。此包不改 RLinf 和 Transformers。
 
 ## 目录结构
 
@@ -58,6 +58,32 @@ python -m fast_rua.train
 
 预留本机端口 18790–18792。训练结束后停止仿真服务。服务会删除单条轨迹的临时记录，训练进程在 `RUA_OUTPUT` 保留初态清单与诊断文件。
 
+## 记录和回放留出集中的回合
+
+在前文配置的工具运行环境中安装 `omegaconf`，进入 `envs/fast_rua` 目录运行以下命令。脚本先核对 `fast_rua.inputs.states()` 生成的 1,400 个训练初态，再按 [LIBERO 协议](https://github.com/roboterax/Fast-RUA/blob/76cde4285fe89b47512dc12028fde914704b1dfa/harness/src/rua_harness/benches/libero/protocol.py) 为相同的 40 个任务各留出编号 35–49 的初态，共 600 条。
+
+要记录其中一条，将 `EVAL_API_BASE` 设为可信模型服务的 Chat Completions 基础地址，以 `/v1` 结尾。每个检查点单独指定一个新的 `EVAL_OUT` 目录。训练服务仍只接受编号 0–34 的初态。
+
+```bash
+python -m fast_rua.evaluate split > held-out.jsonl
+python -m fast_rua.evaluate record --task libero_goal_t0 --seed 35 --out "$EVAL_OUT" \
+  --set "api_base=$EVAL_API_BASE" --set model=fast-rua-4b-sft \
+  --set api=openai --set responses=false --set stream=false --set "sam3_url=$SAM3_URL"
+```
+
+将 `EPISODE` 设为 `record` 输出的回合目录。若评测程序出错或缺少判定，命令以状态码 1 退出。程序运行正常且判定有效时，即使任务失败，命令也以状态码 0 退出。
+
+请将文件保存在一起并限制访问。只有 `record` 会写入 `requests.jsonl`，每行都包含当时的完整请求、图片和工具定义。多轮请求反复保存图片，可能占用大量空间。以下命令从第 2 轮开始回放，将结果写入 `replay.jsonl`，再汇总整个评测目录。如果回合只有一轮，省略 `--from-turn 2`。
+
+```bash
+python -m fast_rua.evaluate replay "$EPISODE" --from-turn 2 > replay.jsonl
+python -m fast_rua.evaluate summarize "$EVAL_OUT"
+```
+
+回放从指定轮次开始，默认为第 1 轮。脚本从 `transcript.json` 读取助手的工具调用和参数，按调用 ID 匹配工具返回结果，最后从 `result.json` 读取终局判定。离线回放不会调用模型、重新执行工具或恢复仿真状态。最后一次请求若失败，助手回复可能为空。
+
+汇总也支持普通评测目录。只有初态正确、运行无报错且 `result.json` 中 `success` 和 `verdict.success` 两个布尔值一致的记录才计入 `success_rate_valid`。没有有效判定时返回 `null`。请分别查看任务失败、缺少判定、运行错误和缺少记录的初态数。重复或超出留出集的记录会报错。
+
 ## 验证与结果
 
 只跑 CPU 测试时，在独立环境安装 `pytest` 和 `omegaconf`，进入配方目录执行：
@@ -66,7 +92,7 @@ python -m fast_rua.train
 python -B -m pytest -q -p no:cacheprovider tests
 ```
 
-本地 5 项通过，覆盖 1,400 个训练初态（trial 0–34）的顺序、OmegaConf 插值、队列深度、工具解析、增量渲染、命令与判定读取。未运行 Hydra 组合或 Ray。
+CPU 测试核对留出集和 1,400 个训练初态（trial 0–34），用合成记录验证汇总、工具调用 ID、缺失回复和从中间轮次回放。其余测试覆盖 OmegaConf 插值、队列深度、工具解析、增量渲染、命令和判定读取。未运行在线评测、Hydra 组合或 Ray。
 
 实机复测时，检查 `updates.*.jsonl` 中每步四个 rank 是否各消费八组、参数采样值是否有限且有变化。将 TensorBoard 中的梯度范数和同步版本与 `versions.*.jsonl` 对照，后者记录各进程首次见到每个版本的生成响应。梯度范数应为有限正数，版本 1、2 应有生成；最后一次同步后可能没有生成窗口。优化器按 60 步配置，默认三步结束，尚未到第五步保存点。
 
